@@ -24,6 +24,9 @@ func DefaultAudioConfig() AudioConfig {
 	}
 }
 
+// Global accessor for HDMI sample rate (platform-specific)
+var GetHdmiAudioSampleRate func() uint32 = func() uint32 { return 0 }
+
 type AudioSource interface {
 	ReadMessage() (msgType uint8, payload []byte, err error)
 	WriteMessage(msgType uint8, payload []byte) error

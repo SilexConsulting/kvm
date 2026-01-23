@@ -98,9 +98,15 @@ func startAudio() error {
 
 	var outputErr, inputErr error
 
-	// Start output audio if enabled and track is available (always uses HDMI)
+	// Start output audio if enabled and track is available
 	if audioOutputEnabled.Load() && currentAudioTrack != nil {
-		outputErr = startOutputAudioUnderMutex(getAlsaDevice("hdmi"))
+		// Prefer HDMI if signal is detected, otherwise fallback to USB gadget
+		alsaDevice := getAlsaDevice("hdmi")
+		if audio.GetHdmiAudioSampleRate() == 0 {
+			audioLogger.Info().Msg("HDMI audio signal not detected, falling back to USB Gadget for output")
+			alsaDevice = getAlsaDevice("usb")
+		}
+		outputErr = startOutputAudioUnderMutex(alsaDevice)
 	}
 
 	// Start input audio if enabled and USB audio device is configured
@@ -160,7 +166,7 @@ func startInputAudioUnderMutex(alsaPlaybackDevice string) error {
 	}
 
 	newSource := audio.NewCgoInputSource(alsaPlaybackDevice, getAudioConfig())
-	newRelay := audio.NewInputRelay()
+	newRelay := audio.NewInputRelay(&newSource)
 
 	if err := newRelay.Start(); err != nil {
 		audioLogger.Error().Err(err).Str("alsaPlaybackDevice", alsaPlaybackDevice).Msg("Failed to start input relay")
@@ -392,8 +398,10 @@ func handleInputTrackForSession(track *webrtc.TrackRemote) {
 		}
 
 		// Process the audio packet
-		if err := processInputPacket(rtpPacket.Payload); err != nil {
-			trackLogger.Warn().Err(err).Msg("failed to process audio packet")
+		if relay := inputRelay.Load(); relay != nil {
+			if err := relay.WriteSample(rtpPacket.Payload); err != nil {
+				trackLogger.Warn().Err(err).Msg("failed to process audio packet")
+			}
 		}
 	}
 }
@@ -402,23 +410,8 @@ func processInputPacket(opusData []byte) error {
 	inputSourceMutex.Lock()
 	defer inputSourceMutex.Unlock()
 
-	source := inputSource.Load()
-	if source == nil || *source == nil {
-		return nil
+	if relay := inputRelay.Load(); relay != nil {
+		return relay.WriteSample(opusData)
 	}
-
-	// Lazy connect on first use
-	if !(*source).IsConnected() {
-		if err := (*source).Connect(); err != nil {
-			return err
-		}
-	}
-
-	// Write opus data, disconnect on error
-	if err := (*source).WriteMessage(0, opusData); err != nil {
-		(*source).Disconnect()
-		return err
-	}
-
 	return nil
 }

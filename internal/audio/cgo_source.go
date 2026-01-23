@@ -84,6 +84,7 @@ func (c *CgoSource) connectOutput() error {
 	if err := os.Setenv("ALSA_CAPTURE_DEVICE", c.alsaDevice); err != nil {
 		c.logger.Warn().Err(err).Str("device", c.alsaDevice).Msg("Failed to set ALSA_CAPTURE_DEVICE")
 	}
+	defer os.Unsetenv("ALSA_CAPTURE_DEVICE")
 
 	const sampleRate = 48000
 	const frameSize = uint16(sampleRate * 20 / 1000) // 20ms frames
@@ -127,6 +128,7 @@ func (c *CgoSource) connectInput() error {
 	if err := os.Setenv("ALSA_PLAYBACK_DEVICE", c.alsaDevice); err != nil {
 		c.logger.Warn().Err(err).Str("device", c.alsaDevice).Msg("Failed to set ALSA_PLAYBACK_DEVICE")
 	}
+	defer os.Unsetenv("ALSA_PLAYBACK_DEVICE")
 
 	C.update_audio_decoder_constants(
 		C.uchar(1), // Mono for USB audio gadget
@@ -164,10 +166,8 @@ func (c *CgoSource) Disconnect() {
 
 	if c.outputDevice {
 		C.jetkvm_audio_capture_close()
-		os.Unsetenv("ALSA_CAPTURE_DEVICE")
 	} else {
 		C.jetkvm_audio_playback_close()
-		os.Unsetenv("ALSA_PLAYBACK_DEVICE")
 	}
 
 	c.connected = false
@@ -177,6 +177,12 @@ func (c *CgoSource) IsConnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.connected
+}
+
+func init() {
+	GetHdmiAudioSampleRate = func() uint32 {
+		return uint32(C.get_hdmi_audio_sample_rate())
+	}
 }
 
 func (c *CgoSource) ReadMessage() (uint8, []byte, error) {

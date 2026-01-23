@@ -167,13 +167,23 @@ void update_audio_decoder_constants(uint8_t ch, uint16_t max_pkt,
  *   hw:1,0 = USB Audio Gadget (direct hardware access, SpeexDSP resampling)
  */
 static void init_alsa_devices_from_env(void) {
-    alsa_capture_device = getenv("ALSA_CAPTURE_DEVICE");
-    if (alsa_capture_device == NULL || alsa_capture_device[0] == '\0') {
+    const char *cap = getenv("ALSA_CAPTURE_DEVICE");
+    if (cap != NULL && cap[0] != '\0') {
+        if (alsa_capture_device != NULL && strcmp(alsa_capture_device, "hw:1,0") != 0 && strcmp(alsa_capture_device, "hw:0,0") != 0) {
+            free((void*)alsa_capture_device);
+        }
+        alsa_capture_device = strdup(cap);
+    } else if (alsa_capture_device == NULL) {
         alsa_capture_device = "hw:1,0";
     }
 
-    alsa_playback_device = getenv("ALSA_PLAYBACK_DEVICE");
-    if (alsa_playback_device == NULL || alsa_playback_device[0] == '\0') {
+    const char *play = getenv("ALSA_PLAYBACK_DEVICE");
+    if (play != NULL && play[0] != '\0') {
+        if (alsa_playback_device != NULL && strcmp(alsa_playback_device, "hw:1,0") != 0 && strcmp(alsa_playback_device, "hw:0,0") != 0) {
+            free((void*)alsa_playback_device);
+        }
+        alsa_playback_device = strdup(play);
+    } else if (alsa_playback_device == NULL) {
         alsa_playback_device = "hw:1,0";
     }
 }
@@ -248,13 +258,18 @@ static unsigned int get_hdmi_audio_sample_rate(void) {
 	if (ioctl(fd, VIDIOC_G_EXT_CTRLS, &ext_ctrls) == -1) {
 		// Provide specific error messages based on errno
 		if (errno == EINVAL) {
-			fprintf(stderr, "ERROR: TC358743 sample rate control not supported (driver version mismatch?)\n");
-			fprintf(stderr, "       Ensure kernel driver supports audio_sampling_rate control\n");
+			// This often means the hardware has detected audio presence but hasn't
+			// locked onto the sample rate clock yet. 
+			static uint32_t einval_count = 0;
+			if (++einval_count % 100 == 1) {
+				fprintf(stdout, "INFO: TC358743 sample rate not yet available (signal present but not locked)\n");
+				fflush(stdout);
+			}
 		} else {
 			fprintf(stderr, "WARNING: TC358743 ioctl failed: %s (errno=%d)\n", strerror(errno), errno);
 			fprintf(stderr, "       Will use 48kHz default sample rate\n");
+			fflush(stderr);
 		}
-		fflush(stderr);
 		close(fd);
 		return 0;
 	}
@@ -935,6 +950,39 @@ retry_read:
 			fflush(stderr);
 			pthread_mutex_unlock(&capture_mutex);
 			return -1;
+		}
+	}
+
+	// Calculate signal energy to detect true silence (only for HDMI)
+	// We check for "digital zero" or very low noise level.
+	// TC358743 usually outputs absolute zero when no signal is present.
+	if (capture_is_hdmi) {
+		int32_t energy = 0;
+		for (uint32_t i = 0; i < hardware_frame_size * capture_channels; i += 8) {
+			int16_t sample = pcm_hw_buffer[i];
+			energy |= (sample < 0) ? -sample : sample;
+		}
+		if (energy == 0) {
+			// No signal detected in this frame, skip encoding
+			static uint32_t silence_log_counter = 0;
+			if (++silence_log_counter % 1000 == 1) {
+				fprintf(stdout, "DEBUG: capture: digital silence detected (HDMI), skipping frame\n");
+				fflush(stdout);
+			}
+			pthread_mutex_unlock(&capture_mutex);
+			return 0;
+		}
+	} else {
+		// Log energy for non-HDMI (USB) occasionally
+		static uint32_t energy_log_counter = 0;
+		if (++energy_log_counter % 1000 == 1) {
+			int32_t energy = 0;
+			for (uint32_t i = 0; i < hardware_frame_size * capture_channels; i += 8) {
+				int16_t sample = pcm_hw_buffer[i];
+				energy |= (sample < 0) ? -sample : sample;
+			}
+			fprintf(stdout, "DEBUG: capture: USB energy level: %d\n", energy);
+			fflush(stdout);
 		}
 	}
 

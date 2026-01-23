@@ -77,6 +77,7 @@ func (d *Diagnostics) LogAll(phase string) {
 
 	d.LogSystemInfo()
 	d.LogInputDevices()
+	d.LogAudioInfo()
 	d.LogI2CInfo()
 	d.LogDeviceFiles()
 	d.LogUSBGadget()

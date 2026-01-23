@@ -142,13 +142,15 @@ func (r *OutputRelay) relayLoop() {
 type InputRelay struct {
 	logger  zerolog.Logger
 	running atomic.Bool
+	source  *AudioSource
 }
 
-func NewInputRelay() *InputRelay {
+func NewInputRelay(source *AudioSource) *InputRelay {
 	logger := logging.GetDefaultLogger().With().Str("component", "audio-input-relay").Logger()
 
 	return &InputRelay{
 		logger: logger,
+		source: source,
 	}
 }
 
@@ -159,6 +161,20 @@ func (r *InputRelay) Start() error {
 
 	r.logger.Debug().Msg("input relay started")
 	return nil
+}
+
+func (r *InputRelay) WriteSample(payload []byte) error {
+	if !r.running.Load() {
+		return nil
+	}
+
+	if !(*r.source).IsConnected() {
+		if err := (*r.source).Connect(); err != nil {
+			return err
+		}
+	}
+
+	return (*r.source).WriteMessage(ipcMsgTypeOpus, payload)
 }
 
 func (r *InputRelay) Stop() {
