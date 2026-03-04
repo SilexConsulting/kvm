@@ -17,7 +17,7 @@ func DefaultAudioConfig() AudioConfig {
 	return AudioConfig{
 		Bitrate:        192,
 		Complexity:     8,
-		BufferPeriods:  12,
+		BufferPeriods:  6,
 		DTXEnabled:     true,
 		FECEnabled:     true,
 		PacketLossPerc: 20,

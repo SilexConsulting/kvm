@@ -215,7 +215,7 @@ func getDefaultConfig() Config {
 		AudioComplexity:      8,
 		AudioDTXEnabled:      true,
 		AudioFECEnabled:      true,
-		AudioBufferPeriods:   12,
+		AudioBufferPeriods:   6,
 		AudioPacketLossPerc:  20,
 	}
 }

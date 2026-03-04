@@ -95,7 +95,7 @@ static uint16_t max_packet_size = 1500;
 static uint8_t opus_dtx_enabled = 1;
 static uint8_t opus_fec_enabled = 1;
 static uint8_t opus_packet_loss_perc = 20;  // Default packet loss compensation percentage
-static uint8_t buffer_period_count = 24;
+static uint8_t buffer_period_count = 6;
 
 static uint32_t sleep_microseconds = 1000;
 static uint32_t sleep_milliseconds = 1;
@@ -142,7 +142,7 @@ void update_audio_constants(uint32_t bitrate, uint8_t complexity,
     max_backoff_us_global = max_backoff > 0 ? max_backoff : 500000;
     opus_dtx_enabled = dtx_enabled ? 1 : 0;
     opus_fec_enabled = fec_enabled ? 1 : 0;
-    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 12;
+    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 6;
     opus_packet_loss_perc = (pkt_loss_perc <= 100) ? pkt_loss_perc : 20;
 }
 
@@ -155,7 +155,7 @@ void update_audio_decoder_constants(uint8_t ch, uint16_t max_pkt,
     sleep_milliseconds = sleep_microseconds / 1000;
     max_attempts_global = max_attempts > 0 ? max_attempts : 5;
     max_backoff_us_global = max_backoff > 0 ? max_backoff : 500000;
-    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 12;
+    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 6;
 }
 
 /**
@@ -902,6 +902,19 @@ retry_read:
 
 	snd_pcm_t *handle = pcm_capture_handle;
 
+	// Check if we are lagging and catch up if necessary
+	if (handle) {
+		snd_pcm_sframes_t delay = 0;
+		if (snd_pcm_delay(handle, &delay) == 0) {
+			// If delay is more than 2 periods, we are falling behind.
+			// Drop oldest samples to catch up to real-time.
+			if (delay > (snd_pcm_sframes_t)hardware_frame_size * 2) {
+				snd_pcm_drop(handle);
+				snd_pcm_prepare(handle);
+			}
+		}
+	}
+
 	pthread_mutex_unlock(&capture_mutex);
 	pcm_rc = snd_pcm_readi(handle, pcm_hw_buffer, hardware_frame_size);
 	pthread_mutex_lock(&capture_mutex);
@@ -1152,6 +1165,19 @@ retry_write:
 	}
 
 	snd_pcm_t *handle = pcm_playback_handle;
+
+	// Check if we are lagging and catch up if necessary
+	if (handle) {
+		snd_pcm_sframes_t delay = 0;
+		if (snd_pcm_delay(handle, &delay) == 0) {
+			// If delay is more than 2 periods, we are falling behind.
+			// Drop oldest samples to catch up to real-time.
+			if (delay > (snd_pcm_sframes_t)pcm_frames * 2) {
+				snd_pcm_drop(handle);
+				snd_pcm_prepare(handle);
+			}
+		}
+	}
 
 	pthread_mutex_unlock(&playback_mutex);
 	pcm_rc = snd_pcm_writei(handle, pcm_buffer, pcm_frames);
