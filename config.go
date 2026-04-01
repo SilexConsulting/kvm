@@ -117,8 +117,10 @@ type Config struct {
 	VideoQualityFactor   float64              `json:"video_quality_factor"`
 	AudioInputAutoEnable bool                 `json:"audio_input_auto_enable"`
 	AudioOutputEnabled   bool                 `json:"audio_output_enabled"`
-	AudioBitrate         int                  `json:"audio_bitrate"`    // kbps (64-256)
-	AudioComplexity      int                  `json:"audio_complexity"` // 0-10
+	AudioOutputSource    string               `json:"audio_output_source"` // "hdmi" or "usb"
+	AudioInputSource     string               `json:"audio_input_source"`  // "hdmi" or "usb"
+	AudioBitrate         int                  `json:"audio_bitrate"`       // kbps (64-256)
+	AudioComplexity      int                  `json:"audio_complexity"`    // 0-10
 	AudioDTXEnabled      bool                 `json:"audio_dtx_enabled"`
 	AudioFECEnabled      bool                 `json:"audio_fec_enabled"`
 	AudioBufferPeriods   int                  `json:"audio_buffer_periods"`   // 2-24
@@ -211,11 +213,13 @@ func getDefaultConfig() Config {
 		VideoQualityFactor:   1.0,
 		AudioInputAutoEnable: false,
 		AudioOutputEnabled:   true,
+		AudioOutputSource:    "hdmi",
+		AudioInputSource:     "usb",
 		AudioBitrate:         192,
 		AudioComplexity:      8,
 		AudioDTXEnabled:      true,
 		AudioFECEnabled:      true,
-		AudioBufferPeriods:   12,
+		AudioBufferPeriods:   8,
 		AudioPacketLossPerc:  20,
 	}
 }
@@ -296,6 +300,13 @@ func LoadConfig() {
 		loadedConfig.AudioFECEnabled = defaults.AudioFECEnabled
 		loadedConfig.AudioBufferPeriods = defaults.AudioBufferPeriods
 		loadedConfig.AudioPacketLossPerc = defaults.AudioPacketLossPerc
+	}
+
+	if loadedConfig.AudioOutputSource == "" {
+		loadedConfig.AudioOutputSource = "hdmi"
+	}
+	if loadedConfig.AudioInputSource == "" {
+		loadedConfig.AudioInputSource = "usb"
 	}
 
 	// fixup old keyboard layout value

@@ -98,14 +98,14 @@ func startAudio() error {
 
 	var outputErr, inputErr error
 
-	// Start output audio if enabled and track is available (always uses HDMI)
+	// Start output audio if enabled and track is available
 	if audioOutputEnabled.Load() && currentAudioTrack != nil {
-		outputErr = startOutputAudioUnderMutex(getAlsaDevice("hdmi"))
+		outputErr = startOutputAudioUnderMutex(getAlsaDevice(config.AudioOutputSource))
 	}
 
 	// Start input audio if enabled and USB audio device is configured
 	if audioInputEnabled.Load() && config.UsbDevices != nil && config.UsbDevices.Audio {
-		inputErr = startInputAudioUnderMutex(getAlsaDevice("usb"))
+		inputErr = startInputAudioUnderMutex(getAlsaDevice(config.AudioInputSource))
 	}
 
 	// Return combined errors if any

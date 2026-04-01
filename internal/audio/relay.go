@@ -90,7 +90,16 @@ func (r *OutputRelay) relayLoop() {
 			retryDelay = 1 * time.Second
 		}
 
+		start := time.Now()
 		msgType, payload, err := (*r.source).ReadMessage()
+		elapsed := time.Since(start)
+
+		if elapsed > 40*time.Millisecond && r.running.Load() {
+			r.logger.Warn().
+				Dur("elapsed", elapsed).
+				Msg("ReadMessage took too long (expected ~20ms)")
+		}
+
 		if err != nil {
 			if !r.running.Load() {
 				break

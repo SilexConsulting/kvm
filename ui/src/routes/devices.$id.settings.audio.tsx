@@ -17,6 +17,8 @@ interface AudioConfigResult {
   fec_enabled: boolean;
   buffer_periods: number;
   packet_loss_perc: number;
+  output_source: string;
+  input_source: string;
 }
 
 const AUDIO_DEFAULTS = {
@@ -53,6 +55,10 @@ export default function SettingsAudioRoute() {
     setAudioBufferPeriods,
     audioPacketLossPerc,
     setAudioPacketLossPerc,
+    audioOutputSource,
+    setAudioOutputSource,
+    audioInputSource,
+    setAudioInputSource,
   } = useSettingsStore();
 
   useEffect(() => {
@@ -75,6 +81,8 @@ export default function SettingsAudioRoute() {
       setAudioFECEnabled(config.fec_enabled);
       setAudioBufferPeriods(config.buffer_periods);
       setAudioPacketLossPerc(config.packet_loss_perc);
+      setAudioOutputSource(config.output_source);
+      setAudioInputSource(config.input_source);
     });
   }, [
     send,
@@ -86,6 +94,8 @@ export default function SettingsAudioRoute() {
     setAudioFECEnabled,
     setAudioBufferPeriods,
     setAudioPacketLossPerc,
+    setAudioOutputSource,
+    setAudioInputSource,
   ]);
 
   const handleAudioOutputEnabledChange = (enabled: boolean) => {
@@ -123,6 +133,8 @@ export default function SettingsAudioRoute() {
     fecEnabled: audioFECEnabled,
     bufferPeriods: audioBufferPeriods,
     packetLossPerc: audioPacketLossPerc,
+    outputSource: audioOutputSource,
+    inputSource: audioInputSource,
   });
 
   const handleAudioConfigChange = (updates: Partial<ReturnType<typeof getCurrentConfig>>) => {
@@ -137,6 +149,8 @@ export default function SettingsAudioRoute() {
       setAudioFECEnabled(config.fecEnabled);
       setAudioBufferPeriods(config.bufferPeriods);
       setAudioPacketLossPerc(config.packetLossPerc);
+      setAudioOutputSource(config.outputSource);
+      setAudioInputSource(config.inputSource);
       notifications.success(m.audio_settings_config_updated());
     });
   };
@@ -172,6 +186,36 @@ export default function SettingsAudioRoute() {
           <Checkbox
             checked={audioInputAutoEnable || false}
             onChange={e => handleAudioInputAutoEnableChange(e.target.checked)}
+          />
+        </SettingsItem>
+
+        <SettingsItem
+          title="Output Source"
+          description="Select the audio source to capture from the host."
+        >
+          <SelectMenuBasic
+            size="SM"
+            value={audioOutputSource}
+            options={[
+              { value: "hdmi", label: "HDMI" },
+              { value: "usb", label: "USB" },
+            ]}
+            onChange={e => handleAudioConfigChange({ outputSource: e.target.value })}
+          />
+        </SettingsItem>
+
+        <SettingsItem
+          title="Input Source"
+          description="Select the audio destination to play back the microphone."
+        >
+          <SelectMenuBasic
+            size="SM"
+            value={audioInputSource}
+            options={[
+              { value: "hdmi", label: "HDMI" },
+              { value: "usb", label: "USB" },
+            ]}
+            onChange={e => handleAudioConfigChange({ inputSource: e.target.value })}
           />
         </SettingsItem>
 

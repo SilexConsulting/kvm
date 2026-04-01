@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <linux/videodev2.h>
+#include <poll.h>
 
 // ARM NEON SIMD optimizations (Cortex-A7 accelerates buffer operations, with scalar fallback)
 #include <arm_neon.h>
@@ -95,7 +96,7 @@ static uint16_t max_packet_size = 1500;
 static uint8_t opus_dtx_enabled = 1;
 static uint8_t opus_fec_enabled = 1;
 static uint8_t opus_packet_loss_perc = 20;  // Default packet loss compensation percentage
-static uint8_t buffer_period_count = 24;
+static uint8_t buffer_period_count = 6;
 
 static uint32_t sleep_microseconds = 1000;
 static uint32_t sleep_milliseconds = 1;
@@ -104,6 +105,9 @@ static uint32_t max_backoff_us_global = 500000;
 
 static atomic_int capture_stop_requested = 0;
 static atomic_int playback_stop_requested = 0;
+
+// Stall detection configuration
+static const double STALL_THRESHOLD_MS = 1000.0; // 1 second stall
 
 // Mutexes protect handle lifecycle and codec operations, NOT the ALSA I/O itself.
 // The mutex is temporarily released during snd_pcm_readi/writei to prevent blocking.
@@ -142,7 +146,7 @@ void update_audio_constants(uint32_t bitrate, uint8_t complexity,
     max_backoff_us_global = max_backoff > 0 ? max_backoff : 500000;
     opus_dtx_enabled = dtx_enabled ? 1 : 0;
     opus_fec_enabled = fec_enabled ? 1 : 0;
-    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 12;
+    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 6;
     opus_packet_loss_perc = (pkt_loss_perc <= 100) ? pkt_loss_perc : 20;
 }
 
@@ -155,7 +159,7 @@ void update_audio_decoder_constants(uint8_t ch, uint16_t max_pkt,
     sleep_milliseconds = sleep_microseconds / 1000;
     max_attempts_global = max_attempts > 0 ? max_attempts : 5;
     max_backoff_us_global = max_backoff > 0 ? max_backoff : 500000;
-    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 12;
+    buffer_period_count = (buf_periods >= 2 && buf_periods <= 24) ? buf_periods : 6;
 }
 
 /**
@@ -310,16 +314,6 @@ static int safe_alsa_open(snd_pcm_t **handle, const char *device, snd_pcm_stream
 	while (attempt < max_attempts_global) {
 		err = snd_pcm_open(handle, device, stream, SND_PCM_NONBLOCK);
 		if (err >= 0) {
-			// Validate that we can switch to blocking mode
-			err = snd_pcm_nonblock(*handle, 0);
-			if (err < 0) {
-				fprintf(stderr, "ERROR: Failed to set blocking mode on %s: %s\n",
-				        device, snd_strerror(err));
-				fflush(stderr);
-				snd_pcm_close(*handle);
-				*handle = NULL;
-				return err;
-			}
 			return 0;
 		}
 
@@ -456,6 +450,10 @@ static int handle_alsa_error(snd_pcm_t *handle, snd_pcm_t **valid_handle,
 
 	if (pcm_rc == -EPIPE) {
 		// Buffer underrun/overrun
+		fprintf(stderr, "WARN: %s: ALSA %s detected (EPIPE)\n",
+		        (handle == pcm_capture_handle) ? "capture" : "playback",
+		        (handle == pcm_capture_handle) ? "overrun" : "underrun");
+		fflush(stderr);
 		(*recovery_attempts)++;
 		if (*recovery_attempts > max_attempts || handle != *valid_handle) {
 			return -1;
@@ -600,9 +598,17 @@ static int configure_alsa_device(snd_pcm_t *handle, const char *device_name, uin
 	err = snd_pcm_hw_params_set_period_size_near(handle, params, &period_size, 0);
 	if (err < 0) return err;
 
+	// Total buffer size = period_size * buffer_period_count
 	snd_pcm_uframes_t buffer_size = period_size * buffer_period_count;
 	err = snd_pcm_hw_params_set_buffer_size_near(handle, params, &buffer_size);
 	if (err < 0) return err;
+
+	// Use async mode for better reliability in non-blocking environments
+	err = snd_pcm_hw_params_set_period_wakeup(handle, params, 1);
+	if (err < 0) {
+		fprintf(stderr, "WARN: %s: Failed to set period wakeup: %s\n", device_name, snd_strerror(err));
+		fflush(stderr);
+	}
 
 	err = snd_pcm_hw_params(handle, params);
 	if (err < 0) return err;
@@ -613,6 +619,12 @@ static int configure_alsa_device(snd_pcm_t *handle, const char *device_name, uin
 
 	fprintf(stdout, "INFO: %s: Hardware negotiated %u Hz (Opus uses %u Hz with SpeexDSP resampling)\n",
 	        device_name, negotiated_rate, opus_sample_rate);
+
+	snd_pcm_uframes_t buffer_size_actual, period_size_actual;
+	snd_pcm_hw_params_get_buffer_size(params, &buffer_size_actual);
+	snd_pcm_hw_params_get_period_size(params, &period_size_actual, 0);
+	fprintf(stdout, "INFO: %s: ALSA HW params: period_size=%lu, buffer_size=%lu\n",
+	        device_name, (unsigned long)period_size_actual, (unsigned long)buffer_size_actual);
 	fflush(stdout);
 
 	err = snd_pcm_sw_params_current(handle, sw_params);
@@ -679,6 +691,14 @@ int jetkvm_audio_capture_init() {
 
 	init_alsa_devices_from_env();
 
+	// Set real-time priority for audio thread
+	struct sched_param param;
+	param.sched_priority = 20; // Moderate priority to avoid starving other tasks
+	if (sched_setscheduler(0, SCHED_RR, &param) == -1) {
+		fprintf(stderr, "WARN: capture: Failed to set SCHED_RR (real-time priority): %s\n", strerror(errno));
+		fflush(stderr);
+	}
+
 	if (__sync_bool_compare_and_swap(&capture_initializing, 0, 1) == 0) {
 		return -EBUSY;
 	}
@@ -713,7 +733,7 @@ int jetkvm_audio_capture_init() {
 		atomic_store(&capture_stop_requested, 0);
 	}
 
-	err = safe_alsa_open(&pcm_capture_handle, alsa_capture_device, SND_PCM_STREAM_CAPTURE);
+	err = safe_alsa_open(&pcm_capture_handle, alsa_capture_device, SND_PCM_STREAM_CAPTURE | SND_PCM_NONBLOCK);
 	if (err < 0) {
 		fprintf(stderr, "Failed to open ALSA capture device %s: %s\n",
 		        alsa_capture_device, snd_strerror(err));
@@ -902,9 +922,126 @@ retry_read:
 
 	snd_pcm_t *handle = pcm_capture_handle;
 
+	// Check if we are lagging and catch up if necessary
+	if (handle) {
+		snd_pcm_sframes_t delay = 0;
+		int delay_err = snd_pcm_delay(handle, &delay);
+		if (delay_err == 0) {
+			// Log delay every ~2 seconds (50 * 20ms = 1s)
+			static uint16_t capture_delay_log_counter = 0;
+			if (++capture_delay_log_counter >= 50) {
+				fprintf(stdout, "INFO: capture: current delay is %ld frames (%.2f ms) state=%s\n", 
+				        (long)delay, (float)delay * 1000.0f / (hardware_sample_rate > 0 ? hardware_sample_rate : 48000),
+				        snd_pcm_state_name(snd_pcm_state(handle)));
+				fflush(stdout);
+				capture_delay_log_counter = 0;
+			}
+			// If delay is more than 6 periods (120ms at 20ms), we are falling behind.
+			// Drop oldest samples to catch up to real-time.
+			if (delay > (snd_pcm_sframes_t)hardware_frame_size * 6) {
+				static uint16_t capture_drop_log_counter = 0;
+				if (++capture_drop_log_counter >= 50) {
+					fprintf(stdout, "WARN: capture: delay too high (%ld frames), dropping audio to catch up\n", (long)delay);
+					fflush(stdout);
+					capture_drop_log_counter = 0;
+				}
+				snd_pcm_drop(handle);
+				snd_pcm_prepare(handle);
+			}
+		} else {
+			static uint16_t capture_delay_err_counter = 0;
+			if (++capture_delay_err_counter >= 100) {
+				fprintf(stderr, "ERR: capture: snd_pcm_delay failed: %s\n", snd_strerror(delay_err));
+				fflush(stderr);
+				capture_delay_err_counter = 0;
+			}
+		}
+	}
+
+	// Use poll to wait for capture data with timeout (to prevent 10s stalls)
+	struct pollfd pfd;
+	snd_pcm_poll_descriptors(handle, &pfd, 1);
 	pthread_mutex_unlock(&capture_mutex);
-	pcm_rc = snd_pcm_readi(handle, pcm_hw_buffer, hardware_frame_size);
+	int poll_rc = poll(&pfd, 1, (int)STALL_THRESHOLD_MS);
 	pthread_mutex_lock(&capture_mutex);
+
+	if (poll_rc == 0) { // Timeout
+		fprintf(stderr, "ERR: capture: ALSA poll timeout (%d ms) state=%s, avail=%ld, triggering reconfiguration\n", 
+		        (int)STALL_THRESHOLD_MS, snd_pcm_state_name(snd_pcm_state(handle)), (long)snd_pcm_avail(handle));
+		fflush(stderr);
+		pthread_mutex_unlock(&capture_mutex);
+		return -1;
+	} else if (poll_rc < 0) { // Error
+		if (errno == EINTR) goto retry_read;
+		fprintf(stderr, "ERR: capture: ALSA poll failed: %s\n", strerror(errno));
+		fflush(stderr);
+		pthread_mutex_unlock(&capture_mutex);
+		return -1;
+	}
+
+	// Double-check availability after poll and before blocking-style check
+	snd_pcm_sframes_t avail = snd_pcm_avail(handle);
+	if (avail < 0) {
+		int err_result = handle_alsa_error(handle, &pcm_capture_handle, &capture_stop_requested,
+		                                    avail, &recovery_attempts,
+		                                    sleep_milliseconds, max_recovery_attempts);
+		if (err_result == 1) goto retry_read;
+		pthread_mutex_unlock(&capture_mutex);
+		return -1;
+	}
+	if (avail == 0) {
+		// Poll returned but no data available? This can happen on some drivers.
+		// Re-poll with a short timeout to see if it's transient.
+		pthread_mutex_unlock(&capture_mutex);
+		return 0; // Skip this frame
+	}
+
+	// Ensure handle is in non-blocking mode before I/O
+	snd_pcm_nonblock(handle, 1);
+
+	// Log FD status occasionally for diagnostic purposes
+	static uint16_t capture_fd_log_counter = 0;
+	if (++capture_fd_log_counter >= 50) {
+		capture_fd_log_counter = 0;
+		struct snd_pcm_status *status;
+		snd_pcm_status_alloca(&status);
+		if (snd_pcm_status(handle, status) == 0) {
+			snd_pcm_uframes_t avail = snd_pcm_status_get_avail(status);
+			snd_pcm_uframes_t delay = snd_pcm_status_get_delay(status);
+			int fd = -1;
+			struct pollfd pfd_check;
+			if (snd_pcm_poll_descriptors(handle, &pfd_check, 1) > 0) {
+				fd = pfd_check.fd;
+				int flags = fcntl(fd, F_GETFL);
+				fprintf(stdout, "INFO: capture: ALSA status: state=%s, avail=%lu, delay=%ld, fd=%d, nonblock=%d\n",
+				        snd_pcm_state_name(snd_pcm_status_get_state(status)),
+				        (unsigned long)avail, (long)delay, fd, (flags & O_NONBLOCK) ? 1 : 0);
+			} else {
+				fprintf(stdout, "INFO: capture: ALSA status: state=%s, avail=%lu, delay=%ld (could not get FD)\n",
+				        snd_pcm_state_name(snd_pcm_status_get_state(status)),
+				        (unsigned long)avail, (long)delay);
+			}
+			fflush(stdout);
+		}
+	}
+
+	struct timespec ts_start, ts_end;
+	clock_gettime(CLOCK_MONOTONIC, &ts_start);
+	pcm_rc = snd_pcm_readi(handle, pcm_hw_buffer, hardware_frame_size);
+	clock_gettime(CLOCK_MONOTONIC, &ts_end);
+
+	double elapsed_ms = (ts_end.tv_sec - ts_start.tv_sec) * 1000.0 + (ts_end.tv_nsec - ts_start.tv_nsec) / 1000000.0;
+	if (elapsed_ms > 40.0) { // 2x normal 20ms frame
+		fprintf(stdout, "WARN: capture: snd_pcm_readi took %.2f ms (expected ~20ms)\n", elapsed_ms);
+		fflush(stdout);
+	}
+
+	if (elapsed_ms > STALL_THRESHOLD_MS) { // 1 second stall
+		fprintf(stderr, "ERR: capture: ALSA stall detected (%.2f ms) in snd_pcm_readi despite poll, triggering reconfiguration\n", elapsed_ms);
+		fflush(stderr);
+		pthread_mutex_unlock(&capture_mutex);
+		return -1; // Return error to trigger reconnection in Go
+	}
 
 	if (handle != pcm_capture_handle || atomic_load(&capture_stop_requested)) {
 		pthread_mutex_unlock(&capture_mutex);
@@ -1003,6 +1140,14 @@ int jetkvm_audio_playback_init() {
 
 	init_alsa_devices_from_env();
 
+	// Set real-time priority for playback thread
+	struct sched_param param;
+	param.sched_priority = 20;
+	if (sched_setscheduler(0, SCHED_RR, &param) == -1) {
+		fprintf(stderr, "WARN: playback: Failed to set SCHED_RR (real-time priority): %s\n", strerror(errno));
+		fflush(stderr);
+	}
+
 	if (__sync_bool_compare_and_swap(&playback_initializing, 0, 1) == 0) {
 		return -EBUSY;
 	}
@@ -1037,7 +1182,7 @@ int jetkvm_audio_playback_init() {
 		atomic_store(&playback_stop_requested, 0);
 	}
 
-	err = safe_alsa_open(&pcm_playback_handle, alsa_playback_device, SND_PCM_STREAM_PLAYBACK);
+	err = safe_alsa_open(&pcm_playback_handle, alsa_playback_device, SND_PCM_STREAM_PLAYBACK | SND_PCM_NONBLOCK);
 	if (err < 0) {
 		fprintf(stderr, "Failed to open ALSA playback device %s: %s\n",
 		        alsa_playback_device, snd_strerror(err));
@@ -1153,9 +1298,125 @@ retry_write:
 
 	snd_pcm_t *handle = pcm_playback_handle;
 
+	// Check if we are lagging and catch up if necessary
+	if (handle) {
+		snd_pcm_sframes_t delay = 0;
+		int delay_err = snd_pcm_delay(handle, &delay);
+		if (delay_err == 0) {
+			// Log delay every ~2 seconds (50 * 20ms = 1s)
+			static uint16_t playback_delay_log_counter = 0;
+			if (++playback_delay_log_counter >= 50) {
+				fprintf(stdout, "INFO: playback: current delay is %ld frames (%.2f ms) state=%s\n", 
+				        (long)delay, (float)delay * 1000.0f / 48000.0f,
+				        snd_pcm_state_name(snd_pcm_state(handle))); // Fixed 48k for playback
+				fflush(stdout);
+				playback_delay_log_counter = 0;
+			}
+			// If delay is more than 6 periods (120ms at 20ms), we are falling behind.
+			// Drop oldest samples to catch up to real-time.
+			if (delay > (snd_pcm_sframes_t)pcm_frames * 6) {
+				static uint16_t playback_drop_log_counter = 0;
+				if (++playback_drop_log_counter >= 50) {
+					fprintf(stdout, "WARN: playback: delay too high (%ld frames), dropping audio to catch up\n", (long)delay);
+					fflush(stdout);
+					playback_drop_log_counter = 0;
+				}
+				snd_pcm_drop(handle);
+				snd_pcm_prepare(handle);
+			}
+		} else {
+			static uint16_t playback_delay_err_counter = 0;
+			if (++playback_delay_err_counter >= 100) {
+				fprintf(stderr, "ERR: playback: snd_pcm_delay failed: %s\n", snd_strerror(delay_err));
+				fflush(stderr);
+				playback_delay_err_counter = 0;
+			}
+		}
+	}
+
+	// Use poll to wait for playback space with timeout (to prevent 10s stalls)
+	struct pollfd pfd;
+	snd_pcm_poll_descriptors(handle, &pfd, 1);
 	pthread_mutex_unlock(&playback_mutex);
-	pcm_rc = snd_pcm_writei(handle, pcm_buffer, pcm_frames);
+	int poll_rc = poll(&pfd, 1, (int)STALL_THRESHOLD_MS);
 	pthread_mutex_lock(&playback_mutex);
+
+	if (poll_rc == 0) { // Timeout
+		fprintf(stderr, "ERR: playback: ALSA poll timeout (%d ms) state=%s, avail=%ld, triggering reconfiguration\n", 
+		        (int)STALL_THRESHOLD_MS, snd_pcm_state_name(snd_pcm_state(handle)), (long)snd_pcm_avail(handle));
+		fflush(stderr);
+		pthread_mutex_unlock(&playback_mutex);
+		return -2;
+	} else if (poll_rc < 0) { // Error
+		if (errno == EINTR) goto retry_write;
+		fprintf(stderr, "ERR: playback: ALSA poll failed: %s\n", strerror(errno));
+		fflush(stderr);
+		pthread_mutex_unlock(&playback_mutex);
+		return -2;
+	}
+
+	// Double-check availability after poll and before blocking-style check
+	snd_pcm_sframes_t avail = snd_pcm_avail(handle);
+	if (avail < 0) {
+		int err_result = handle_alsa_error(handle, &pcm_playback_handle, &playback_stop_requested,
+		                                    avail, &recovery_attempts,
+		                                    sleep_milliseconds, max_recovery_attempts);
+		if (err_result == 1) goto retry_write;
+		pthread_mutex_unlock(&playback_mutex);
+		return -2;
+	}
+	if (avail == 0) {
+		// Poll returned but no space available?
+		pthread_mutex_unlock(&playback_mutex);
+		return 0; // Skip this frame
+	}
+
+	// Ensure handle is in non-blocking mode before I/O
+	snd_pcm_nonblock(handle, 1);
+
+	// Log FD status occasionally for diagnostic purposes
+	static uint16_t playback_fd_log_counter = 0;
+	if (++playback_fd_log_counter >= 50) {
+		playback_fd_log_counter = 0;
+		struct snd_pcm_status *status;
+		snd_pcm_status_alloca(&status);
+		if (snd_pcm_status(handle, status) == 0) {
+			snd_pcm_uframes_t avail = snd_pcm_status_get_avail(status);
+			snd_pcm_uframes_t delay = snd_pcm_status_get_delay(status);
+			int fd = -1;
+			struct pollfd pfd_check;
+			if (snd_pcm_poll_descriptors(handle, &pfd_check, 1) > 0) {
+				fd = pfd_check.fd;
+				int flags = fcntl(fd, F_GETFL);
+				fprintf(stdout, "INFO: playback: ALSA status: state=%s, avail=%lu, delay=%ld, fd=%d, nonblock=%d\n",
+				        snd_pcm_state_name(snd_pcm_status_get_state(status)),
+				        (unsigned long)avail, (long)delay, fd, (flags & O_NONBLOCK) ? 1 : 0);
+			} else {
+				fprintf(stdout, "INFO: playback: ALSA status: state=%s, avail=%lu, delay=%ld (could not get FD)\n",
+				        snd_pcm_state_name(snd_pcm_status_get_state(status)),
+				        (unsigned long)avail, (long)delay);
+			}
+			fflush(stdout);
+		}
+	}
+
+	struct timespec ts_start, ts_end;
+	clock_gettime(CLOCK_MONOTONIC, &ts_start);
+	pcm_rc = snd_pcm_writei(handle, pcm_buffer, pcm_frames);
+	clock_gettime(CLOCK_MONOTONIC, &ts_end);
+
+	double elapsed_ms = (ts_end.tv_sec - ts_start.tv_sec) * 1000.0 + (ts_end.tv_nsec - ts_start.tv_nsec) / 1000000.0;
+	if (elapsed_ms > 40.0) { // 2x normal 20ms frame
+		fprintf(stdout, "WARN: playback: snd_pcm_writei took %.2f ms (expected ~20ms)\n", elapsed_ms);
+		fflush(stdout);
+	}
+
+	if (elapsed_ms > STALL_THRESHOLD_MS) { // 1 second stall
+		fprintf(stderr, "ERR: playback: ALSA stall detected (%.2f ms) in snd_pcm_writei despite poll, triggering reconfiguration\n", elapsed_ms);
+		fflush(stderr);
+		pthread_mutex_unlock(&playback_mutex);
+		return -2; // Return error to trigger reconnection in Go
+	}
 
 	if (handle != pcm_playback_handle || atomic_load(&playback_stop_requested)) {
 		pthread_mutex_unlock(&playback_mutex);

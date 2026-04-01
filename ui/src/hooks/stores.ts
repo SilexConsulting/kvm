@@ -399,6 +399,10 @@ export interface SettingsState {
   setAudioSampleRate: (value: number) => void;
   audioPacketLossPerc: number;
   setAudioPacketLossPerc: (value: number) => void;
+  audioOutputSource: string;
+  setAudioOutputSource: (value: string) => void;
+  audioInputSource: string;
+  setAudioInputSource: (value: string) => void;
 
   resetMicrophoneState: () => void;
 }
@@ -469,6 +473,11 @@ export const useSettingsStore = create(
       setAudioSampleRate: (value: number) => set({ audioSampleRate: value }),
       audioPacketLossPerc: 20,
       setAudioPacketLossPerc: (value: number) => set({ audioPacketLossPerc: value }),
+
+      audioOutputSource: "hdmi",
+      setAudioOutputSource: (value: string) => set({ audioOutputSource: value }),
+      audioInputSource: "usb",
+      setAudioInputSource: (value: string) => set({ audioInputSource: value }),
 
       resetMicrophoneState: () => set({ microphoneEnabled: false }),
     }),

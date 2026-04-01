@@ -955,12 +955,14 @@ func rpcSetAudioInputEnabled(enabled bool) error {
 }
 
 type AudioConfigResponse struct {
-	Bitrate        int  `json:"bitrate"`
-	Complexity     int  `json:"complexity"`
-	DTXEnabled     bool `json:"dtx_enabled"`
-	FECEnabled     bool `json:"fec_enabled"`
-	BufferPeriods  int  `json:"buffer_periods"`
-	PacketLossPerc int  `json:"packet_loss_perc"`
+	Bitrate        int    `json:"bitrate"`
+	Complexity     int    `json:"complexity"`
+	DTXEnabled     bool   `json:"dtx_enabled"`
+	FECEnabled     bool   `json:"fec_enabled"`
+	BufferPeriods  int    `json:"buffer_periods"`
+	PacketLossPerc int    `json:"packet_loss_perc"`
+	OutputSource   string `json:"output_source"`
+	InputSource    string `json:"input_source"`
 }
 
 func rpcGetAudioConfig() (AudioConfigResponse, error) {
@@ -973,10 +975,12 @@ func rpcGetAudioConfig() (AudioConfigResponse, error) {
 		FECEnabled:     cfg.FECEnabled,
 		BufferPeriods:  int(cfg.BufferPeriods),
 		PacketLossPerc: int(cfg.PacketLossPerc),
+		OutputSource:   config.AudioOutputSource,
+		InputSource:    config.AudioInputSource,
 	}, nil
 }
 
-func rpcSetAudioConfig(bitrate int, complexity int, dtxEnabled bool, fecEnabled bool, bufferPeriods int, packetLossPerc int) error {
+func rpcSetAudioConfig(bitrate int, complexity int, dtxEnabled bool, fecEnabled bool, bufferPeriods int, packetLossPerc int, outputSource string, inputSource string) error {
 	ensureConfigLoaded()
 
 	if bitrate < 64 || bitrate > 256 {
@@ -991,6 +995,12 @@ func rpcSetAudioConfig(bitrate int, complexity int, dtxEnabled bool, fecEnabled 
 	if packetLossPerc < 0 || packetLossPerc > 100 {
 		return fmt.Errorf("packet loss percentage must be between 0 and 100")
 	}
+	if outputSource != "hdmi" && outputSource != "usb" {
+		return fmt.Errorf("invalid output source: %s", outputSource)
+	}
+	if inputSource != "hdmi" && inputSource != "usb" {
+		return fmt.Errorf("invalid input source: %s", inputSource)
+	}
 
 	config.AudioBitrate = bitrate
 	config.AudioComplexity = complexity
@@ -998,6 +1008,8 @@ func rpcSetAudioConfig(bitrate int, complexity int, dtxEnabled bool, fecEnabled 
 	config.AudioFECEnabled = fecEnabled
 	config.AudioBufferPeriods = bufferPeriods
 	config.AudioPacketLossPerc = packetLossPerc
+	config.AudioOutputSource = outputSource
+	config.AudioInputSource = inputSource
 
 	return SaveConfig()
 }
@@ -1349,7 +1361,7 @@ var rpcHandlers = map[string]RPCHandler{
 	"setAudioInputEnabled":    {Func: rpcSetAudioInputEnabled, Params: []string{"enabled"}},
 	"refreshHdmiConnection":   {Func: rpcRefreshHdmiConnection},
 	"getAudioConfig":          {Func: rpcGetAudioConfig},
-	"setAudioConfig":          {Func: rpcSetAudioConfig, Params: []string{"bitrate", "complexity", "dtxEnabled", "fecEnabled", "bufferPeriods", "packetLossPerc"}},
+	"setAudioConfig":          {Func: rpcSetAudioConfig, Params: []string{"bitrate", "complexity", "dtxEnabled", "fecEnabled", "bufferPeriods", "packetLossPerc", "outputSource", "inputSource"}},
 	"restartAudioOutput":      {Func: rpcRestartAudioOutput},
 	"getAudioInputAutoEnable": {Func: rpcGetAudioInputAutoEnable},
 	"setAudioInputAutoEnable": {Func: rpcSetAudioInputAutoEnable, Params: []string{"enabled"}},
